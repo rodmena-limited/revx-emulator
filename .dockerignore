@@ -1,0 +1,15 @@
+.git
+.venv
+.env
+*.pem
+keys.json
+.issue.db
+.pytest_cache
+.mypy_cache
+.ruff_cache
+__pycache__
+tests
+scripts
+audit
+*.md
+!README.md

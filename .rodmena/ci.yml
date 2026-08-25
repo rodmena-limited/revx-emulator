@@ -1,0 +1,47 @@
+version: 1
+
+concurrency:
+  group: ci-${{ ref }}
+  cancel_in_progress: true
+
+jobs:
+
+  quality:
+    name: "Lint, types, hygiene"
+    image: rodmenalimited/ci-python:3.12
+    steps:
+      - name: Sync dependencies
+        run: uv sync --frozen
+      - name: Lockfile in sync
+        run: uv lock --check
+      - name: Ruff
+        run: uv run ruff check src tests scripts
+      - name: Format check
+        run: uv run ruff format --check src tests scripts
+      - name: Mypy strict
+        run: uv run mypy
+      - name: File-size cap (500 soft / 550 hard)
+        run: uv run python scripts/check_line_cap.py src tests scripts
+      - name: No key material in tree
+        run: sh scripts/check_secrets.sh
+
+  tests:
+    name: "Tests"
+    needs: [quality]
+    image: rodmenalimited/ci-python:3.12
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    timeout_minutes: 15
+    resources:
+      cpu: 2
+      memory_mb: 1024
+    steps:
+      - name: Sync dependencies
+        run: uv sync --frozen
+      - name: Unit tests
+        run: uv run pytest tests/unit -q --junitxml=report-unit.xml
+      - name: Integration tests (real uvicorn over TCP)
+        run: uv run pytest tests/integration -q --junitxml=report-int.xml
+    artifacts:
+      - report-unit.xml
+      - report-int.xml

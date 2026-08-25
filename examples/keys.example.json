@@ -1,0 +1,4 @@
+{
+  "_comment": "api_key -> Ed25519 PUBLIC key. Value is either inline PEM text or a path (relative to this file) to a .pem file. Generate a pair with: revx-emulator keygen --out ./keys",
+  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": "./keys/public.pem"
+}
