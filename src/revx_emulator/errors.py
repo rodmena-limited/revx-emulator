@@ -17,8 +17,15 @@ from starlette.responses import Response
 # Messages measured on the venue (byte-exact) -------------------------------
 MSG_CANDLE_WINDOW_LIMIT = "Lookup window interval exceeds the limit of 1000 candles"
 MSG_TIMESTAMP_FUTURE = "Request timestamp is in the future"
+MSG_RATE_LIMIT = "Rate limit exceeded"  # recorded: ``Rate limit exceeded | status=429 | ...``
 # Messages assumed (not yet measured) -------------------------------------
 MSG_UNAUTHORIZED = "Unauthorized"
+MSG_TIMESTAMP_STALE = "Request timestamp is too old"  # measured: -45 s -> 409 (text unmeasured)
+MSG_INSUFFICIENT_FUNDS = "Insufficient funds"
+MSG_ORDER_NOT_FOUND = "Order not found"
+MSG_DUPLICATE_CLIENT_ID = "Duplicate client_order_id"
+MSG_POST_ONLY_CROSS = "Post-only order would cross the book"
+MSG_ORDER_NOT_OPEN = "Order is not open"
 
 
 def no_such_pair(symbol: str) -> str:
@@ -54,3 +61,10 @@ def error_response(
     message: str, status: int, now_ms: int, extra: Mapping[str, Any] | None = None
 ) -> Response:
     return json_response(error_body(message, now_ms, extra), status)
+
+
+def rate_limit_response(now_ms: int, retry_after_ms: int) -> Response:
+    """429 with the recorded body and ``Retry-After`` in MILLISECONDS (venue quirk)."""
+    resp = error_response(MSG_RATE_LIMIT, 429, now_ms)
+    resp.headers["retry-after"] = str(max(0, retry_after_ms))
+    return resp

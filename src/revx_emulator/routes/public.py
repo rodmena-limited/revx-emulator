@@ -10,10 +10,10 @@ from typing import Any
 from fastapi import APIRouter, Request
 from starlette.responses import Response
 
-from revx_emulator.candles import build_candles, resolve_window
+from revx_emulator.candles import build_candles, history_floor, resolve_window
 from revx_emulator.config import REGIONS, EmulatorConfig
 from revx_emulator.errors import VenueError, json_response, no_such_pair
-from revx_emulator.state import MarketState
+from revx_emulator.state import DAY_MS, MarketState, decode_cursor
 from revx_emulator.tickers import ticker_row
 
 router = APIRouter(prefix="/api")
@@ -75,19 +75,26 @@ async def tickers(
     region_name = _region(region, cfg)
     wanted = market.symbols()
     if symbols:
-        requested = [market.resolve_pair(s.strip()) for s in symbols.split(",") if s.strip()]
-        wanted = [p for p in requested if p is not None and p in wanted]
+        # Measured: ``?symbols=ETH-BTC`` -> 400 ``No such pair: ETH-BTC`` (recorded tickers.json).
+        wanted = [_pair(market, s.strip()) for s in symbols.split(",") if s.strip()]
     rows: list[dict[str, Any]] = []
     for pair in wanted:
         book = market.book(pair, region_name)
         if book is None:
             continue
-        row = ticker_row(pair, market.pairs[pair]["quote_step"], book, market.trades.get(pair, []))
+        row = ticker_row(
+            pair,
+            market.pairs[pair]["quote_step"],
+            book,
+            market.trades.get(pair, []),
+            region=region_name,
+            now_ms=cfg.now_ms(),
+        )
         if row is not None:
             rows.append(row)
-    return json_response(
-        {"data": rows, "metadata": {"region": region_name, "timestamp": cfg.now_ms()}}
-    )
+    # Recorded (tickers_uk.json / tickers_eea.json): ``metadata`` is ``{timestamp}`` only; the
+    # region is echoed per ROW.
+    return json_response({"data": rows, "metadata": {"timestamp": cfg.now_ms()}})
 
 
 @router.get("/1.0/public/trades/all")
@@ -108,18 +115,23 @@ async def trades_all(
         raise VenueError(400, "Invalid limit")
     cursor_key = None
     if cursor is not None:
-        from revx_emulator.state import decode_cursor
-
         try:
             cursor_key = decode_cursor(cursor)
         except ValueError as exc:
             raise VenueError(400, "Invalid cursor") from exc
+    # Measured quirk: a cursor walk that names no start_date ends after ~24 h of tape.
+    floor = cfg.now_ms() - DAY_MS if cursor_key is not None and start_date is None else None
     page, next_cursor = market.trades_page(
-        pair, start_ms=start_date, end_ms=end_date, cursor=cursor_key, limit=page_size
+        pair,
+        start_ms=start_date,
+        end_ms=end_date,
+        cursor=cursor_key,
+        limit=page_size,
+        floor_ms=floor,
     )
-    metadata: dict[str, Any] = {"timestamp": cfg.now_ms()}
-    if next_cursor is not None:
-        metadata["next_cursor"] = next_cursor
+    # Assumed: the venue's public partial page is unrecorded; every recorded last page on the
+    # venue (auth trades, orders, private trades) uses the ``""`` sentinel, so we do too.
+    metadata: dict[str, Any] = {"timestamp": cfg.now_ms(), "next_cursor": next_cursor or ""}
     return json_response({"data": page, "metadata": metadata})
 
 
@@ -136,7 +148,8 @@ async def candles(
     pair = _pair(market, symbol)
     region_name = _region(region, cfg)
     window = resolve_window(interval, since, until, cfg.now_ms())
-    rows = build_candles(market.trades.get(pair, []), window)
+    floor = history_floor(window.interval_ms // 60_000, cfg.now_ms())
+    rows = build_candles(market.trades.get(pair, []), window, floor_ms=floor)
     return json_response(
         {"data": rows, "metadata": {"region": region_name, "timestamp": cfg.now_ms()}}
     )

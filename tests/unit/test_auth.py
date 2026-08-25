@@ -82,36 +82,40 @@ def test_tampered_signature_401(
 def test_future_timestamp_409_at_boundary(
     client: TestClient, private_key: Ed25519PrivateKey, clock: Clock, config: EmulatorConfig
 ) -> None:
-    inside = clock.now_ms + config.future_tolerance_ms
-    assert (
-        client.get(BALANCES, headers=sign_literal(private_key, inside, "GET", BALANCES)).status_code
-        == 200
+    """Measured 2026-08-25: +4.5 s accepted, +5 s -> 409. The literals are sent as requests so
+    the test cannot follow a drifting config value."""
+    assert config.future_tolerance_ms == 4_500
+    plus_4500 = sign_literal(private_key, clock.now_ms + 4_500, "GET", BALANCES)
+    assert client.get(BALANCES, headers=plus_4500).status_code == 200
+    plus_5000 = sign_literal(private_key, clock.now_ms + 5_000, "GET", BALANCES)
+    assert client.get(BALANCES, headers=plus_5000).status_code == 409
+    resp = client.get(
+        BALANCES, headers=sign_literal(private_key, clock.now_ms + 4_501, "GET", BALANCES)
     )
-    resp = client.get(BALANCES, headers=sign_literal(private_key, inside + 1, "GET", BALANCES))
-    assert resp.status_code == 409
+    assert resp.status_code == 409, "the edge is the measured-OK value: one ms past it is refused"
     assert resp.json()["message"] == "Request timestamp is in the future"
     assert list(resp.json()) == ["message", "error_id", "timestamp"]
 
 
-def test_stale_timestamp_401_at_boundary(
+def test_stale_timestamp_409_at_boundary(
     client: TestClient, private_key: Ed25519PrivateKey, clock: Clock, config: EmulatorConfig
 ) -> None:
-    inside = clock.now_ms - config.past_tolerance_ms
-    assert (
-        client.get(BALANCES, headers=sign_literal(private_key, inside, "GET", BALANCES)).status_code
-        == 200
+    """Measured 2026-08-25: -30 s accepted, -45 s -> 409 (like the future case)."""
+    assert config.past_tolerance_ms == 30_000
+    minus_30s = sign_literal(private_key, clock.now_ms - 30_000, "GET", BALANCES)
+    assert client.get(BALANCES, headers=minus_30s).status_code == 200
+    stale = client.get(
+        BALANCES, headers=sign_literal(private_key, clock.now_ms - 30_001, "GET", BALANCES)
     )
-    assert (
-        client.get(
-            BALANCES, headers=sign_literal(private_key, inside - 1, "GET", BALANCES)
-        ).status_code
-        == 401
-    )
+    assert stale.status_code == 409
+    assert stale.json()["message"] == "Request timestamp is too old"
+    minus_45s = sign_literal(private_key, clock.now_ms - 45_000, "GET", BALANCES)
+    assert client.get(BALANCES, headers=minus_45s).status_code == 409
     # the clock is the emulator's: move it forward and the same request goes stale
     fresh = sign_literal(private_key, clock.now_ms, "GET", BALANCES)
     assert client.get(BALANCES, headers=fresh).status_code == 200
     clock.now_ms += config.past_tolerance_ms + 1
-    assert client.get(BALANCES, headers=fresh).status_code == 401
+    assert client.get(BALANCES, headers=fresh).status_code == 409
 
 
 def test_path_must_start_at_api(
@@ -128,8 +132,8 @@ def test_query_string_is_signed(
     path, query = "/api/1.0/orders/active", "symbols=BTC-USD"
     ok = sign_literal(private_key, clock.now_ms, "GET", path, query)
     resp = client.get(f"{path}?{query}", headers=ok)
-    assert resp.status_code == 501, "auth passed; the route itself is pending"
-    assert resp.json()["pending"] == "matching-engine"
+    assert resp.status_code == 200, "auth passed; the route answered"
+    assert resp.json() == {"data": [], "metadata": {"next_cursor": "", "timestamp": clock.now_ms}}
     unsigned_query = sign_literal(private_key, clock.now_ms, "GET", path)
     assert client.get(f"{path}?{query}", headers=unsigned_query).status_code == 401
 
@@ -142,8 +146,8 @@ def test_body_is_signed(client: TestClient, private_key: Ed25519PrivateKey, cloc
     )
     ok = sign_literal(private_key, clock.now_ms, "POST", path, body=body)
     resp = client.post(path, content=body, headers={**ok, "content-type": "application/json"})
-    assert resp.status_code == 501
-    assert resp.json()["message"].startswith("Not implemented in revx-emulator")
+    assert resp.status_code == 400, "auth passed; the engine rejected the incomplete body"
+    assert "order_configuration" in resp.json()["message"]
     other = body.replace(b'"buy"', b'"sell"')
     assert (
         client.post(

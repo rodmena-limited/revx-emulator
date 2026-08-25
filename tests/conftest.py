@@ -15,7 +15,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from revx_emulator.app import create_app
-from revx_emulator.config import EmulatorConfig, packaged_fixtures_dir, parse_balances
+from revx_emulator.config import (
+    EmulatorConfig,
+    LimitsConfig,
+    packaged_fixtures_dir,
+    parse_balances,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 API_KEY = "0123456789abcdef" * 4  # 64 hex chars, like a real key id
@@ -82,11 +87,14 @@ def clock() -> Clock:
 
 @pytest.fixture
 def config(private_key: Ed25519PrivateKey, clock: Clock) -> EmulatorConfig:
+    # Rate limits are OFF for the general suite (a frozen clock never refills a bucket);
+    # tests/unit/test_limits.py switches them on explicitly.
     return EmulatorConfig(
         fixtures_dir=packaged_fixtures_dir(),
         api_keys={API_KEY: private_key.public_key()},
         balances=parse_balances(SAMPLE_BALANCES),
         now_ms=clock,
+        limits=LimitsConfig(enabled=False),
     )
 
 

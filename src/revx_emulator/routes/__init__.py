@@ -1,1 +1,1 @@
-"""HTTP routers: health probes, public market data, authenticated account/orders, admin."""
+"""HTTP routers: health, metrics, public + authenticated market data, orders, admin, faults."""

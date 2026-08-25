@@ -8,7 +8,8 @@ Order of checks (assumed; the venue's order is unmeasured — see README "Assump
   3. signature header decodes as base64         -> else 401
   4. Ed25519 verify over the rebuilt message    -> else 401
   5. timestamp > now + future_tolerance         -> 409 "Request timestamp is in the future"
-  6. timestamp < now - past_tolerance           -> 401
+  6. timestamp < now - past_tolerance           -> 409 (measured: -45 s -> 409; text assumed)
+A key listed by the ``revoked_key`` fault is treated as unknown (401) while the fault is on.
 The signature is verified over the RAW bytes the client sent (path, query, body), which is
 what a correct client must sign; no re-minification is attempted.
 
@@ -29,7 +30,13 @@ from cryptography.exceptions import InvalidSignature
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from revx_emulator.config import EmulatorConfig
-from revx_emulator.errors import MSG_TIMESTAMP_FUTURE, MSG_UNAUTHORIZED, error_body
+from revx_emulator.errors import (
+    MSG_TIMESTAMP_FUTURE,
+    MSG_TIMESTAMP_STALE,
+    MSG_UNAUTHORIZED,
+    error_body,
+)
+from revx_emulator.faults import FaultState
 from revx_emulator.signing import HEADER_API_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, build_message
 
 log = logging.getLogger("revx_emulator.auth")
@@ -52,8 +59,9 @@ class Rejection:
 
 
 class RequestVerifier:
-    def __init__(self, config: EmulatorConfig):
+    def __init__(self, config: EmulatorConfig, faults: FaultState | None = None):
         self._config = config
+        self._faults = faults
 
     @staticmethod
     def is_protected(path: str) -> bool:
@@ -71,6 +79,8 @@ class RequestVerifier:
         public_key = self._config.api_keys.get(api_key or "")
         if public_key is None:
             return Rejection(401, MSG_UNAUTHORIZED, "unknown_api_key")
+        if self._faults is not None and self._faults.is_revoked(api_key):
+            return Rejection(401, MSG_UNAUTHORIZED, "revoked_key")
 
         ts_raw = headers.get(HEADER_TIMESTAMP.lower(), "")
         if not ts_raw.isdigit():
@@ -92,7 +102,7 @@ class RequestVerifier:
         if timestamp_ms > now + self._config.future_tolerance_ms:
             return Rejection(409, MSG_TIMESTAMP_FUTURE, "timestamp_future")
         if timestamp_ms < now - self._config.past_tolerance_ms:
-            return Rejection(401, MSG_UNAUTHORIZED, "timestamp_stale")
+            return Rejection(409, MSG_TIMESTAMP_STALE, "timestamp_stale")
         return None
 
 

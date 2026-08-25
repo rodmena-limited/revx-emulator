@@ -129,7 +129,7 @@ def test_trades_pagination_is_continuous(client: TestClient) -> None:
         params={"symbol": "BTC-USD", "limit": 150, "cursor": first["metadata"]["next_cursor"]},
     ).json()
     assert len(second["data"]) == 50
-    assert "next_cursor" not in second["metadata"], "a partial page ends the pagination"
+    assert second["metadata"]["next_cursor"] == "", "a partial page ends with the '' sentinel"
     assert first["data"] + second["data"] == recorded
     assert (
         client.get(TRADES, params={"symbol": "BTC-USD", "cursor": "not-base64!"}).status_code == 400
@@ -137,35 +137,50 @@ def test_trades_pagination_is_continuous(client: TestClient) -> None:
     assert client.get(TRADES).status_code == 400, "symbol is required"
 
 
-def test_trades_date_filters_are_inclusive(client: TestClient) -> None:
+def test_trades_date_window_is_half_open(client: TestClient) -> None:
+    """Measured 2026-08-25: explicit windows are [start, end)."""
     recorded = fixture_json("trades_btc.json")["data"]
     start, end = recorded[20]["timestamp"], recorded[10]["timestamp"]
     rows = client.get(
         TRADES, params={"symbol": "BTC-USD", "start_date": start, "end_date": end}
     ).json()["data"]
-    assert rows == [t for t in recorded if start <= t["timestamp"] <= end]
-    assert rows[0] == recorded[10] and rows[-1] == recorded[20]
+    assert rows == [t for t in recorded if start <= t["timestamp"] < end]
+    assert rows[-1] == recorded[20] and recorded[10] not in rows
+    assert recorded[11] in rows  # known positive: the row just inside the window is there
 
 
 def test_tickers_are_consistent_with_book_and_tape(client: TestClient) -> None:
     resp = client.get("/api/1.0/public/tickers", params={"region": "UK"})
     assert resp.status_code == 200
     body = resp.json()
-    assert body["metadata"] == {"region": "UK", "timestamp": FROZEN_NOW_MS}
+    recorded_meta = fixture_json("revx_client/tickers_uk.json")["metadata"]
+    assert body["metadata"].keys() == recorded_meta.keys() == {"timestamp"}, (
+        "the region is echoed per row, never in metadata (recorded tickers_uk.json)"
+    )
+    assert body["metadata"] == {"timestamp": FROZEN_NOW_MS}
     rows = {row["symbol"]: row for row in body["data"]}
     assert set(rows) == {"BTC/USD", "ETH/USD"}
     btc = rows["BTC/USD"]
-    assert list(btc) == [
-        "symbol",
-        "bid",
-        "ask",
-        "mid",
-        "last_price",
-        "low_24h",
-        "high_24h",
-        "price_change_24h",
-        "volume_24h",
-    ]
+    recorded_row = fixture_json("revx_client/tickers_uk.json")["data"][0]  # the venue's keys
+    assert (
+        list(btc)
+        == list(recorded_row)
+        == [
+            "symbol",
+            "bid",
+            "ask",
+            "mid",
+            "last_price",
+            "low_24h",
+            "high_24h",
+            "price_change_24h",
+            "volume_24h",
+            "quote_volume_24h",
+            "region",
+        ]
+    )
+    assert btc["quote_volume_24h"] == recorded_row["quote_volume_24h"] == ""
+    assert btc["region"] == "UK"
     book = fixture_json("ob_btc.json")["data"]
     assert Decimal(btc["bid"]) == Decimal(book["bids"][0]["price"])
     assert Decimal(btc["ask"]) == min(Decimal(level["price"]) for level in book["asks"])
@@ -175,10 +190,14 @@ def test_tickers_are_consistent_with_book_and_tape(client: TestClient) -> None:
     tape = fixture_json("trades_btc.json")["data"]
     assert Decimal(btc["last_price"]) == Decimal(tape[0]["price"])
     assert Decimal(btc["volume_24h"]) == sum(Decimal(t["quantity"]) for t in tape)
-    only_eth = client.get("/api/1.0/public/tickers", params={"symbols": "ETH-USD,ETH-BTC"}).json()[
-        "data"
-    ]
+    only_eth = client.get("/api/1.0/public/tickers", params={"symbols": "ETH-USD"}).json()["data"]
     assert [row["symbol"] for row in only_eth] == ["ETH/USD"]
+    recorded_400 = fixture_json("tickers.json")  # GET /1.0/public/tickers?symbols=ETH-BTC
+    for symbols in ("ETH-BTC", "ETH-USD,ETH-BTC"):
+        resp = client.get("/api/1.0/public/tickers", params={"symbols": symbols, "region": "UK"})
+        assert resp.status_code == 400, "recorded: an unknown symbol is 400, not filtered out"
+        assert resp.json()["message"] == recorded_400["message"] == "No such pair: ETH-BTC"
+        assert list(resp.json()) == list(recorded_400)
 
 
 def test_currencies_cover_every_pair(client: TestClient) -> None:

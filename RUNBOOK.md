@@ -12,8 +12,13 @@ deployment note below is about making that impossible.
 uv sync
 uv run revx-emulator keygen --out ./keys                    # once; private.pem is 0600
 printf '{"%s": "keys/public.pem"}\n' "$(uv run revx-emulator keygen --out ./keys | sed -n 's/.*"\([0-9a-f]\{64\}\)".*/\1/p')" > keys.json
-uv run revx-emulator serve --port 8305 --keys keys.json --default-region UK
+uv run revx-emulator serve --port 8305 --keys keys.json --default-region UK --feed synthetic --seed 42
 ```
+
+Feeds: `--feed fixtures` (static), `--feed synthetic --seed N` (deterministic walk),
+`--feed replay --replay-dir DIR` (recorded jsonl / datashard tapes), `--feed redis --redis-url
+redis://host:6379/2 --symbols BTC-USD,ETH-USD` (the recorder's `ct:` keys — the emulator never
+reads the venue; `/_admin/state` → `engine.feed.origin` tells you which recorder owns the streams).
 
 Health: `curl -sI http://127.0.0.1:8305/readyz` (HEAD) or `curl -s .../readyz` (GET).
 `/readyz` is **503** until the fixtures load; `/healthz` is 200 whenever the process is up.
@@ -40,11 +45,33 @@ Stop it by PID only: `lsof -i :8305 -t | xargs -r kill` or `kill $(cat pidfile)`
 | `--keys FILE` | none | `{api_key: public PEM or path}`; without it every `/api/1.0/*` non-public call is 401 |
 | `--keys-optional` | off | tolerate a missing keys file (container default) |
 | `--balances FILE` | USD 500.00 | list of balance rows, string amounts |
-| `--default-region` | `EEA` | `metadata.region` when the request omits it (venue measured: EEA) |
-| `--future-tolerance-ms` / `--past-tolerance-ms` | 5000 / 60000 | clock-skew window (assumed, see README) |
+| `--default-region` | `EEA` | public endpoints' region when the request omits it (venue measured: EEA) |
+| `--account-region` | `UK` | the region the account trades on (measured: the UK account's `/1.0` book == public `region=UK`): its ladder is what the engine matches on and what `/1.0/order-book` and `/1.0/tickers` serve |
+| `--future-tolerance-ms` / `--past-tolerance-ms` | 4500 / 30000 | clock-skew window (measured edges: +4.5 s OK / +5 s 409, −30 s OK / −45 s 409) |
+| `--feed`, `--replay-dir`, `--replay-speed`, `--redis-url`, `--symbols`, `--seed`, `--step-ms`, `--pump-interval-ms` | fixtures, -, 1.0, redis://127.0.0.1:6379/2, BTC-USD,ETH-USD, 0, 500, 250 | market-data source (see §1); `--pump-interval-ms 0` pumps only on requests |
+| `--fill-model` | `queue` | the active fill model; the other two shadow it in `/_admin/state` |
+| `--duplicate-client-order-id` | `reject` | 409 on a re-POSTed `client_order_id` (spends a placement) or `accept` |
+| `--post-only-reject` | `ack_rejected` | post-only cross → ack `state=rejected`, or `http_400` |
+| `--no-rate-limits`, `--day-window`, `--[no-]replace-counts-as-placement` | limits on, `rolling`, on | the venue's buckets (README) |
 
-`POST /_admin/reset` reloads the fixtures from disk; `GET /_admin/state` shows what is loaded
-(API keys are shown as 6-char prefixes only).
+`POST /_admin/reset` reloads the fixtures, wipes orders/fills, restores balances, empties every
+bucket and clears every fault; `GET /_admin/state` shows config, market, engine (orders, fills,
+balances, feed, fill models with hashes, `fills_hash` settlement digest), market (per-region
+books, the account ladder, `fed_regions`), bucket state and active faults (API keys as 6-char
+prefixes only); `POST /_admin/advance` pumps the feed once; `POST /_admin/feed` pushes a
+book/prints by hand (`{"symbol": "BTC-USD", "bids": [[price, qty, count]], "asks": [...],
+"trades": [{"price", "quantity", "side", "timestamp"}]}`).
+
+## 3a. Faults
+
+`GET /_admin/faults` lists what is on; `POST /_admin/faults` with `{"storm_429": {"retry_after_ms": 1000}}`,
+`{"venue_down": {"duration_ms": 5000}}`, `{"clock_skew": {"offset_ms": 60000}}`,
+`{"revoked_key": {"api_key": "<key id>"}}`, `{"post_only_race": {"remaining": 3}}`,
+`{"timeout_after_accept": {"mode": "drop"}}`, `{"malformed_body": {"mode": "truncate"}}`,
+`{"post_5xx": {"status": 503}}`, `{"duplicate_fills": true}`, `{"out_of_order_fills": true}`;
+`DELETE /_admin/faults` clears all. Faults that close connections (`venue_down`,
+`timeout_after_accept` drop) log `Exception in ASGI application: ConnectionDropped` in uvicorn —
+that line is the fault firing, not a bug. `/_admin` is never affected by faults.
 
 ## 4. Diagnosing 401 / 409 from a client
 
@@ -56,10 +83,14 @@ The auth log line (`INFO revx_emulator.auth auth rejected reason=…`) names the
 | `bad_timestamp` | `X-Revx-Timestamp` must be integer epoch **milliseconds** |
 | `bad_signature_encoding` | signature must be standard base64 |
 | `invalid_signature` | message mismatch: path must start at `/api`, query without `?`, body bytes exactly as sent, method upper-case, Ed25519 over the raw string |
-| `timestamp_future` (409) | client clock ahead of the emulator by more than the tolerance |
-| `timestamp_stale` | request older than the tolerance |
+| `timestamp_future` (409) | client clock ahead of the emulator by more than 4.5 s |
+| `timestamp_stale` (409) | request older than 30 s (check `clock_skew` in `/_admin/faults`) |
+| `revoked_key` | the `revoked_key` fault is on for that key id |
 
 Keys and signatures are never logged in full. Do not add logging that does.
+
+A **429** names its bucket in `/_admin/state` → `limits.buckets[*].refused`; `Retry-After` is in
+milliseconds. `revx_emulator_rate_limited_total{bucket}` on `/metrics` counts them.
 
 ## 5. Updating fixtures from the venue
 
@@ -76,8 +107,10 @@ Then run `make test-unit`: the conformance tests compare the emulator against
 `tests/fixtures/` byte for byte, so refresh both copies together and expect the tests to
 tell you if the venue changed shape.
 
-## 6. Known gaps (v0)
+## 6. Known gaps (v0.1)
 
-Orders, fills, private trades, authenticated market data, rate limits, fault injection —
-all `501` with `"pending": "matching-engine"`. Tracked as revx-emulator v0.1
-(crypto-trader ticket 0010).
+- `GET /api/1.0/transactions` is still 501 (no recording).
+- The post-only rejection body and the stale-timestamp message text are assumed until
+  crypto-trader #18 records them (README "Assumed").
+- `venue_down` closes connections after the status line; it does not refuse the TCP connect.
+- Datashard replay needs the optional `replay` extra (pyarrow); jsonl tapes need nothing.

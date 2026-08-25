@@ -6,6 +6,6 @@ exactly the way the venue does; order endpoints are pending the matching
 engine ticket and answer 501 with a clear body.
 """
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"
 
 __all__ = ["__version__"]

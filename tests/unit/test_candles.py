@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from itertools import pairwise
 
 from fastapi.testclient import TestClient
 
@@ -86,6 +87,14 @@ def test_aggregation_known_values() -> None:
             "close": "9.75",
             "volume": "2.25000001",
         },
+        {  # recorded shape: an empty bucket after the first trade is a flat candle
+            "start": 1_000_000 + MINUTE,
+            "open": "9.75",
+            "high": "9.75",
+            "low": "9.75",
+            "close": "9.75",
+            "volume": "0.00000000",
+        },
         {
             "start": 1_000_000 + 2 * MINUTE,
             "open": "12.5",
@@ -111,6 +120,9 @@ def test_candles_from_recorded_tape_conserve_volume(client: TestClient) -> None:
     assert sum(Decimal(r["volume"]) for r in rows) == sum(Decimal(t["quantity"]) for t in tape)
     starts = [r["start"] for r in rows]
     assert starts == sorted(starts) and 0 < len(rows) <= (newest - oldest) // (5 * MINUTE) + 1
+    assert all(b - a == 5 * MINUTE for a, b in pairwise(starts)), (
+        "no gaps: empty buckets are flat candles"
+    )
     # the tape is newest first; same-millisecond prints keep the venue's sequence
     assert Decimal(rows[0]["open"]) == Decimal(tape[-1]["price"])
     assert Decimal(rows[-1]["close"]) == Decimal(tape[0]["price"])

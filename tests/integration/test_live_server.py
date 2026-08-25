@@ -22,6 +22,14 @@ from revx_emulator.signing import generate_keypair
 from tests.conftest import API_KEY, sign_literal
 
 
+class _AnyInt:
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, int) and not isinstance(other, bool)
+
+
+ANY_INT = _AnyInt()
+
+
 @dataclass
 class Server:
     base_url: str
@@ -117,7 +125,8 @@ def test_query_encoding_over_real_http(server: Server) -> None:
         f"{server.base_url}{path}?{query}",
         headers=sign_literal(server.private_key, now_ms, "GET", path, query),
     )
-    assert resp.status_code == 501 and resp.json()["pending"] == "matching-engine"
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"data": [], "metadata": {"next_cursor": "", "timestamp": ANY_INT}}
 
 
 def test_public_defaults_from_cli_flags(server: Server) -> None:
@@ -137,3 +146,101 @@ def test_public_defaults_from_cli_flags(server: Server) -> None:
         and err.json()["message"] == "Lookup window interval exceeds the limit of 1000 candles"
     )
     assert httpx.post(f"{server.base_url}/_admin/reset").json()["status"] == "ok"
+
+
+def test_order_lifecycle_over_real_http(server: Server) -> None:
+    now_ms = time.time_ns() // 1_000_000
+    body = json.dumps(
+        {
+            "client_order_id": "int-1",
+            "symbol": "BTC-USD",
+            "side": "buy",
+            "order_configuration": {
+                "limit": {
+                    "base_size": "0.0001",
+                    "price": "79000.00",
+                    "execution_instructions": ["post_only"],
+                }
+            },
+        },
+        separators=(",", ":"),
+    ).encode()
+    headers = sign_literal(server.private_key, now_ms, "POST", "/api/1.0/orders", body=body)
+    headers["content-type"] = "application/json"
+    resp = httpx.post(f"{server.base_url}/api/1.0/orders", content=body, headers=headers)
+    assert resp.status_code == 200, resp.text
+    ack = resp.json()["data"][0]
+    assert ack["state"] == "new" and ack["client_order_id"] == "int-1"
+    path = f"/api/1.0/orders/{ack['venue_order_id']}"
+    order = httpx.get(
+        server.base_url + path, headers=sign_literal(server.private_key, now_ms, "GET", path)
+    ).json()["data"]
+    assert order["status"] == "new" and order["price"] == "79000.00"
+    balances = httpx.get(
+        f"{server.base_url}/api/1.0/balances",
+        headers=sign_literal(server.private_key, now_ms, "GET", "/api/1.0/balances"),
+    ).json()
+    assert balances[0]["reserved"] == "7.90"
+    cancel = httpx.delete(
+        server.base_url + path, headers=sign_literal(server.private_key, now_ms, "DELETE", path)
+    )
+    assert cancel.status_code == 200 and cancel.json()["data"][0]["state"] == "cancelled"
+
+
+def test_rate_limit_429_over_real_http(server: Server) -> None:
+    """Public bucket: 1/s per endpoint on the served artifact (limits are ON in the CLI)."""
+    url = f"{server.base_url}/api/1.0/public/tickers"
+    first = httpx.get(url)
+    second = httpx.get(url)
+    assert first.status_code == 200 and second.status_code == 429
+    assert second.headers["retry-after"].isdigit() and int(second.headers["retry-after"]) <= 1000
+    assert second.json()["message"] == "Rate limit exceeded"
+    time.sleep(1.05)
+    assert httpx.get(url).status_code == 200
+
+
+def test_metrics_head_equals_get_over_real_http(server: Server) -> None:
+    """Same status and headers; the body length may drift by a few bytes between the two
+    requests because the bucket-token gauges refill with wall time (exact parity is proved on
+    a frozen clock in tests/unit/test_metrics.py)."""
+    url = f"{server.base_url}/metrics"
+    httpx.head(url), httpx.get(url)  # warm-up (label rows)
+    head, get = httpx.head(url), httpx.get(url)
+    assert head.status_code == get.status_code == 200 and head.content == b""
+    assert abs(int(head.headers["content-length"]) - len(get.content)) < 32
+    head_h = {k: v for k, v in head.headers.items() if k not in ("date", "content-length")}
+    get_h = {k: v for k, v in get.headers.items() if k not in ("date", "content-length")}
+    assert head_h == get_h and get.headers["content-type"].startswith("text/plain")
+    assert "revx_emulator_requests_total" in get.text
+
+
+def test_dropped_connection_faults_over_real_tcp(server: Server) -> None:
+    """``venue_down`` and ``timeout_after_accept`` close the socket after the status line:
+    a real client sees a transport error, and the accepted order exists afterwards."""
+    faults = f"{server.base_url}/_admin/faults"
+    assert httpx.post(faults, json={"venue_down": {"remaining": 1}}).status_code == 200
+    with pytest.raises(httpx.RemoteProtocolError):
+        httpx.get(f"{server.base_url}/healthz")
+    assert httpx.get(f"{server.base_url}/healthz").status_code == 200, "one request only"
+    now_ms = time.time_ns() // 1_000_000
+    body = json.dumps(
+        {
+            "client_order_id": "int-drop",
+            "symbol": "BTC-USD",
+            "side": "buy",
+            "order_configuration": {"limit": {"base_size": "0.0001", "price": "78000.00"}},
+        },
+        separators=(",", ":"),
+    ).encode()
+    headers = sign_literal(server.private_key, now_ms, "POST", "/api/1.0/orders", body=body)
+    headers["content-type"] = "application/json"
+    assert httpx.post(faults, json={"timeout_after_accept": {"mode": "drop"}}).status_code == 200
+    with pytest.raises(httpx.RemoteProtocolError):
+        httpx.post(f"{server.base_url}/api/1.0/orders", content=body, headers=headers)
+    httpx.delete(faults)
+    active = httpx.get(
+        f"{server.base_url}/api/1.0/orders/active",
+        headers=sign_literal(server.private_key, now_ms, "GET", "/api/1.0/orders/active"),
+    ).json()["data"]
+    assert [o["client_order_id"] for o in active] == ["int-drop"], "created despite the drop"
+    assert httpx.post(f"{server.base_url}/_admin/reset").status_code == 200
