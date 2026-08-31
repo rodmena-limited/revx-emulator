@@ -426,4 +426,4 @@ def test_resting_order_fills_from_pushed_prints_and_books(
     assert len(seen) == len(set(seen)) == 3, "the cursor walk is complete and gap-free"
     state = client.get("/_admin/state").json()["engine"]["fill_models"]
     assert state["active"] == "queue" and state["models"]["queue"]["fills"] == 3
-    assert {m for m in state["models"]} == {"trade_through", "queue", "intensity"}
+    assert {m for m in state["models"]} == {"trade_through", "queue", "intensity", "predatory"}

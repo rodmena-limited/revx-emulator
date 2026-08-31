@@ -146,6 +146,7 @@ def test_runner_reports_models_side_by_side_and_hashes_the_active_sequence() -> 
         "trade_through",
         "queue",
         "intensity",
+        "predatory",
     ]
     assert all(m["fills"] == 0 for m in state["models"].values())
     active = runner.on_prints(PAIR, [print_at("99", "0.1")])

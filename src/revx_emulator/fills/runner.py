@@ -16,10 +16,11 @@ from typing import Any
 from revx_emulator.feeds.base import Print, Snapshot
 from revx_emulator.fills.base import FillModel, ModelFill, Resting
 from revx_emulator.fills.intensity import IntensityModel
+from revx_emulator.fills.predatory import PredatoryModel
 from revx_emulator.fills.queue import QueueModel
 from revx_emulator.fills.trade_through import TradeThroughModel
 
-MODEL_ORDER = ("trade_through", "queue", "intensity")
+MODEL_ORDER = ("trade_through", "queue", "intensity", "predatory")
 
 
 def fill_line(seq: int, f: ModelFill) -> str:
@@ -52,6 +53,7 @@ class FillRunner:
             "trade_through": TradeThroughModel(),
             "queue": QueueModel(),
             "intensity": IntensityModel(seed, intensity_a, intensity_k),
+            "predatory": PredatoryModel(),
         }
         self._on_fill = on_fill
         self.reset()

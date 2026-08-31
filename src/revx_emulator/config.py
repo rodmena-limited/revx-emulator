@@ -20,7 +20,7 @@ REGIONS: tuple[str, ...] = ("UK", "EEA")
 DEFAULT_REGION = "EEA"  # measured: region omitted -> metadata.region == "EEA"
 ACCOUNT_REGION = "UK"  # measured: the account's /1.0 book == public region=UK book
 FEEDS: tuple[str, ...] = ("fixtures", "synthetic", "replay", "redis")
-FILL_MODELS: tuple[str, ...] = ("trade_through", "queue", "intensity")
+FILL_MODELS: tuple[str, ...] = ("trade_through", "queue", "intensity", "predatory")
 DAY_WINDOWS: tuple[str, ...] = ("rolling", "utc")
 DUPLICATE_MODES: tuple[str, ...] = ("reject", "accept")
 POST_ONLY_REJECT_MODES: tuple[str, ...] = ("ack_rejected", "http_400")
