@@ -12,6 +12,9 @@
   venue_down           connection closed without a response for ``duration_ms`` / ``remaining``
                        requests (the listening socket stays up so ``/_admin`` still answers)
   post_only_race       the next ``remaining`` post-only orders are rejected as crossing
+  replace_404          ``PUT /api/1.0/orders/<id>`` -> 404 "Active order with ID '<id>' not
+                       found." for ``remaining`` requests - the parent-lookup race crypto-trader
+                       measured live (433 on 2026-08-31) and hardened against (their #123)
 ``remaining`` (when accepted) counts hits down to zero and then clears the fault by itself.
 """
 
@@ -37,6 +40,7 @@ FAULT_NAMES: tuple[str, ...] = (
     "revoked_key",
     "venue_down",
     "post_only_race",
+    "replace_404",
 )
 ORDERS_PATH = "/api/1.0/orders"
 
@@ -224,6 +228,15 @@ class FaultMiddleware:
         if storm is not None and path.startswith(storm["paths"]):
             f.consume("storm_429")
             await rate_limit_response(self._now(), storm["retry_after_ms"])(scope, receive, send)
+            return
+        if (
+            method == "PUT"
+            and path.startswith(ORDERS_PATH + "/")
+            and f.consume("replace_404") is not None
+        ):
+            oid = path.rsplit("/", 1)[-1]
+            payload = error_body(f"Active order with ID '{oid}' not found.", self._now())
+            await json_response(payload, 404)(scope, receive, send)
             return
         is_place = method == "POST" and path == ORDERS_PATH
         if is_place and (cfg := f.consume("post_5xx")) is not None:

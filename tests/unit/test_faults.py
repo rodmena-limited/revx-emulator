@@ -37,7 +37,7 @@ def set_fault(client: TestClient, name: str, config: Any = True) -> dict[str, An
 
 def test_listing_and_validation(client: TestClient) -> None:
     body = client.get(FAULTS).json()
-    assert body["active"] == {} and "storm_429" in body["known"] and len(body["known"]) == 10
+    assert body["active"] == {} and "storm_429" in body["known"] and len(body["known"]) == 11
     assert client.post(FAULTS, json={"nope": True}).status_code == 400
     assert client.post(FAULTS, json={"post_5xx": {"status": 200}}).status_code == 400
     assert client.post(FAULTS, json={"clock_skew": {}}).status_code == 400
@@ -296,3 +296,30 @@ async def test_delay_uses_the_event_loop_not_a_blocking_sleep(client: TestClient
     await asyncio.gather(mw(scope, receive, send), ticker())
     assert ticks == 5 and [m["type"] for m in captured][-1] == "http.response.body"
     faults.clear()
+
+
+def test_replace_404_hits_only_PUT_orders_and_clears_by_count(
+    client: TestClient, api: Api
+) -> None:
+    """The parent-lookup race crypto-trader measured live (433 PUT-404s on 2026-08-31,
+    their #123): the venue answers 404 naming the id in the path, the parent may or may
+    not be live. Both directions: the fault 404s exactly ``remaining`` PUTs (place and
+    reads untouched), then a PUT works again - and the 404 body carries the live venue's
+    exact sentence shape, because the client-side classifier keys on it."""
+    ack = ack_of(api.limit("r-1", "buy", "79000.00", "0.0001"))
+    vid = ack["venue_order_id"]
+    set_fault(client, "replace_404", {"remaining": 2})
+    for _ in range(2):
+        resp = api.put(
+            f"/api/1.0/orders/{vid}",
+            {"client_order_id": f"r-{time.monotonic_ns()}", "price": "78999.00"},
+        )
+        assert resp.status_code == 404
+        assert f"Active order with ID '{vid}' not found." == resp.json()["message"]
+    assert api.get("/api/1.0/orders/active").status_code == 200, "reads untouched"
+    assert len(api.get("/api/1.0/orders/active").json()["data"]) == 1, "the parent LIVES"
+    resp = api.put(
+        f"/api/1.0/orders/{vid}",
+        {"client_order_id": "r-after", "price": "78999.00", "base_size": "0.0001"},
+    )
+    assert resp.status_code in (200, 201), "count exhausted: the fault cleared itself"
