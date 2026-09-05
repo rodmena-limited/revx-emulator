@@ -2,7 +2,8 @@
 
 Ids: ``venue_order_id`` is a UUID derived from ``sha256(seed:order:n)`` (v4 layout) and trade
 ids are ``uuid3`` over ``seed:trade:n`` (the venue mints v3 trade ids); ``n`` is a per-instance
-counter, so the same seed and the same request sequence reproduce the same ids.
+counter, so the same seed and the same request sequence reproduce the same ids. An UNSEEDED
+minter (seed 0) folds a per-instance nonce in, so ids never repeat across restarts (#47).
 """
 
 from __future__ import annotations
@@ -153,20 +154,41 @@ class Order:
 
 
 class IdMinter:
-    def __init__(self, seed: int) -> None:
+    """Venue order / trade ids.
+
+    crypto-trader #47 (2026-08-27): with the default ``seed=0`` every emulator RESTART re-minted
+    the same id sequence, so one ``venue_order_id`` was shared by 14 distinct client orders across
+    the soak and 2,194 audit rows were dead-lettered on the trader's UNIQUE constraint. The real
+    venue never reuses an id. So: an UNSEEDED minter (``seed == 0``) mixes a per-instance nonce
+    into every id and is unique across restarts; an explicitly SEEDED minter stays reproducible
+    (``test_ids_are_deterministic_per_seed``: same seed + same request sequence = same ids) and
+    therefore repeats across restarts BY DESIGN - a replay wants exactly that.
+    """
+
+    def __init__(self, seed: int, *, nonce: str | None = None) -> None:
         self.seed = seed
+        self.nonce = nonce if nonce is not None else ("" if seed else uuid.uuid4().hex)
         self.orders = 0
         self.trades = 0
+
+    @property
+    def deterministic(self) -> bool:
+        return self.nonce == ""
 
     def reset(self) -> None:
         self.orders = 0
         self.trades = 0
+        if not self.deterministic:
+            self.nonce = uuid.uuid4().hex  # a reset must not re-mint the ids already handed out
+
+    def _key(self, kind: str, n: int) -> str:
+        return f"{self.seed}:{self.nonce}:{kind}:{n}" if self.nonce else f"{self.seed}:{kind}:{n}"
 
     def order_id(self) -> str:
         self.orders += 1
-        digest = hashlib.sha256(f"{self.seed}:order:{self.orders}".encode()).digest()
+        digest = hashlib.sha256(self._key("order", self.orders).encode()).digest()
         return str(uuid.UUID(bytes=digest[:16], version=4))
 
     def trade_id(self) -> str:
         self.trades += 1
-        return str(uuid.uuid3(TRADE_NAMESPACE, f"{self.seed}:trade:{self.trades}"))
+        return str(uuid.uuid3(TRADE_NAMESPACE, self._key("trade", self.trades)))
